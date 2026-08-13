@@ -5,8 +5,8 @@
 
 Pumice keeps worktree-scoped development services alive while a finite command
 uses them. One daemon directly owns the service process groups. A
-`ServiceGuard` connection owns the references acquired through it, and closing
-that connection releases them atomically.
+`ServiceGuard` owns the references acquired through its scoped Effect RPC
+streams, and closing the guard releases them atomically.
 
 Both resources surrounding a run are async-disposable:
 

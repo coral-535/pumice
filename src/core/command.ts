@@ -11,7 +11,6 @@ export interface StartCommandOptions {
 
 export class RunningCommand implements AsyncDisposable {
   readonly definition: NormalizedCommandDefinition;
-  readonly pid: number | undefined;
   readonly exited: Promise<ProcessResult>;
 
   #process: ManagedProcess;
@@ -25,8 +24,11 @@ export class RunningCommand implements AsyncDisposable {
       terminationGracePeriod: this.definition.terminationGracePeriod,
       additionalArgs: options.additionalArgs,
     });
-    this.pid = this.#process.pid;
     this.exited = this.#process.exited;
+  }
+
+  get pid(): number | undefined {
+    return this.#process.pid;
   }
 
   terminate(signal: NodeJS.Signals = "SIGTERM"): Promise<ProcessResult> {

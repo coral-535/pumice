@@ -76,19 +76,6 @@ export class DaemonDisconnectedError extends PumiceError {
   }
 }
 
-export function serializeError(error: unknown): SerializedError {
-  const value = asRecord(error);
-  return {
-    name: error instanceof Error ? error.name : "Error",
-    message: error instanceof Error ? error.message : String(error),
-    code: stringValue(value.code),
-    service: stringValue(value.service),
-    generation: numberValue(value.generation),
-    exitCode: nullableNumberValue(value.exitCode),
-    signal: stringValue(value.signal) as NodeJS.Signals | undefined,
-  };
-}
-
 export function deserializeError(input: unknown): PumiceError {
   if (!input || typeof input !== "object") return new PumiceError(String(input));
   const value = input as Partial<SerializedError>;
@@ -121,20 +108,4 @@ function stripStartupPrefix(value: Partial<SerializedError>): string {
   return value.message?.startsWith(prefix)
     ? value.message.slice(prefix.length)
     : (value.message ?? "");
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function numberValue(value: unknown): number | undefined {
-  return typeof value === "number" ? value : undefined;
-}
-
-function nullableNumberValue(value: unknown): number | null | undefined {
-  return value === null || typeof value === "number" ? value : undefined;
 }

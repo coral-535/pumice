@@ -1,28 +1,33 @@
 #!/usr/bin/env node
 
+import { NodeRuntime } from "@effect/platform-node";
+import { Effect } from "effect";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DaemonServer } from "./core/daemon.ts";
 import { acquireDaemonLock } from "./core/runtime.ts";
 
 const options = parseArguments(process.argv.slice(2));
-await mkdir(dirname(options.lockPath), { recursive: true, mode: 0o700 });
-const lock = await acquireDaemonLock(options.lockPath);
-if (!lock) process.exit(0);
+const main = Effect.scoped(
+  Effect.gen(function* () {
+    yield* Effect.promise(() => mkdir(dirname(options.lockPath), { recursive: true, mode: 0o700 }));
+    const lock = yield* Effect.promise(() => acquireDaemonLock(options.lockPath));
+    if (!lock) return;
 
-const daemon = new DaemonServer({ socketPath: options.socketPath, idleTimeout: 250 });
-const stop = () => void daemon.close();
-process.once("SIGINT", stop);
-process.once("SIGTERM", stop);
+    const daemon = new DaemonServer({ socketPath: options.socketPath, idleTimeout: 250 });
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        await daemon.close();
+        await lock.close();
+        await rm(options.lockPath, { force: true });
+      }),
+    );
+    yield* Effect.promise(() => daemon.listen());
+    yield* Effect.promise(() => daemon.closed);
+  }),
+);
 
-try {
-  await daemon.listen();
-  await daemon.closed;
-} finally {
-  await daemon.close();
-  await lock.close();
-  await rm(options.lockPath, { force: true });
-}
+NodeRuntime.runMain(main);
 
 function parseArguments(arguments_: string[]): { socketPath: string; lockPath: string } {
   const values = new Map<string, string | undefined>();

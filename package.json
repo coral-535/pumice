@@ -47,6 +47,10 @@
     "prepublishOnly": "vp run build",
     "prepare": "vp config --no-agent"
   },
+  "dependencies": {
+    "@effect/platform-node": "4.0.0-rc.108",
+    "effect": "4.0.0-rc.108"
+  },
   "devDependencies": {
     "@types/node": "^26.1.1",
     "bumpp": "^11.1.0",

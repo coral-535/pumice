@@ -15,7 +15,6 @@ export class Service implements AsyncDisposable {
   readonly definition: NormalizedServiceDefinition;
   readonly key: string;
   readonly generation: number;
-  readonly pid: number | undefined;
   readonly exited: Promise<ProcessResult>;
 
   #process: ManagedProcess;
@@ -29,8 +28,11 @@ export class Service implements AsyncDisposable {
       env: definition.env,
       stdio: "ignore",
     });
-    this.pid = this.#process.pid;
     this.exited = this.#process.exited;
+  }
+
+  get pid(): number | undefined {
+    return this.#process.pid;
   }
 
   static start(

@@ -204,6 +204,21 @@ test("ServiceGuard starts and retires the canonical worktree daemon", async () =
   await waitForMissing(runtime.lockPath, 3_000);
 });
 
+test("an open guard session keeps an otherwise idle daemon alive", async () => {
+  await using temporary = await temporaryDirectory();
+  const socketPath = join(temporary.path, "daemon.sock");
+  const daemon = await new DaemonServer({ socketPath, idleTimeout: 40 }).listen();
+  const guard = await ServiceGuard.connect(temporary.path, { socketPath, startDaemon: false });
+
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(daemon.connectionCount, 1);
+  assert.equal(await fileExists(socketPath), true);
+
+  await guard.run([]);
+  await guard[Symbol.asyncDispose]();
+  await daemon.closed;
+});
+
 interface TestServiceDefinition extends ServiceDefinition {
   stoppedPath: string;
 }

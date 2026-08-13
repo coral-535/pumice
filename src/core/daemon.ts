@@ -1,5 +1,7 @@
+import { NodeSocketServer } from "@effect/platform-node";
+import { Cause, Effect, Exit, Fiber, Layer, Queue, Stream } from "effect";
+import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 import { mkdir, rm } from "node:fs/promises";
-import { createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { deferred, type Deferred } from "./deferred.ts";
 import {
@@ -7,9 +9,15 @@ import {
   normalizePlan,
   type NormalizedServiceDefinition,
 } from "./definitions.ts";
-import { ServiceConfigurationError, ServiceStartupError, serializeError } from "./errors.ts";
-import { JsonLineChannel } from "./ipc.ts";
+import { ServiceConfigurationError, ServiceStartupError } from "./errors.ts";
 import type { ProcessResult } from "./process.ts";
+import {
+  DaemonRpcs,
+  toDaemonRpcError,
+  type AcquiredService,
+  type DaemonMessage,
+  type DaemonRpcError,
+} from "./protocol.ts";
 import { Service } from "./service.ts";
 
 export interface DaemonServerOptions {
@@ -18,18 +26,22 @@ export interface DaemonServerOptions {
 }
 
 export interface AcquiredPlan {
-  services: Array<{
-    name: string;
-    generation: number;
-    action: "started" | "reused";
-  }>;
+  services: AcquiredService[];
 }
 
-interface DaemonConnection {
-  channel: JsonLineChannel;
-  references: Map<string, ServiceRecord>;
-  closed: boolean;
+interface SessionLease {
+  type: "session";
+  released: boolean;
 }
+
+interface ServiceLease {
+  type: "services";
+  queue: Queue.Queue<DaemonMessage, DaemonRpcError>;
+  references: Map<string, ServiceRecord>;
+  released: boolean;
+}
+
+type DaemonLease = SessionLease | ServiceLease;
 
 interface ServiceRecord {
   definition: NormalizedServiceDefinition;
@@ -37,52 +49,72 @@ interface ServiceRecord {
   generation: number;
   service: Service;
   state: "starting" | "ready" | "stopping";
-  connections: Set<DaemonConnection>;
+  leases: Set<ServiceLease>;
   ready: Promise<void>;
 }
 
 interface AcquireResult {
   added: boolean;
   record: ServiceRecord;
-  publicRecord: AcquiredPlan["services"][number];
+  publicRecord: AcquiredService;
 }
 
+/** Worktree daemon whose socket, connections, and RPC requests are Effect scopes. */
 export class DaemonServer {
   readonly socketPath: string;
   readonly idleTimeout: number | null;
   readonly closed: Promise<void>;
 
-  #connections = new Set<DaemonConnection>();
+  #leases = new Set<DaemonLease>();
+  #connections = new Set<SessionLease>();
   #services = new Map<string, ServiceRecord>();
   #nextGeneration = 1;
-  #server: Server | undefined;
+  #fiber: Fiber.Fiber<never, unknown> | undefined;
   #closing = false;
+  #cleaned = false;
   #closePromise: Promise<void> | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
-  #closed: Deferred<void>;
+  #closed: Deferred<void> = deferred<void>();
 
   constructor(options: DaemonServerOptions) {
     if (!options?.socketPath) throw new TypeError("socketPath is required");
     this.socketPath = options.socketPath;
     this.idleTimeout = options.idleTimeout ?? null;
-    this.#closed = deferred<void>();
     this.closed = this.#closed.promise;
   }
 
   async listen(): Promise<this> {
-    if (this.#server) throw new Error("daemon is already listening");
+    if (this.#fiber) throw new Error("daemon is already listening");
     await mkdir(dirname(this.socketPath), { recursive: true, mode: 0o700 });
     await rm(this.socketPath, { force: true });
-    const server = createServer((socket) => this.#accept(socket));
-    this.#server = server;
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => reject(error);
-      server.once("error", onError);
-      server.listen(this.socketPath, () => {
-        server.off("error", onError);
-        resolve();
-      });
+
+    const started = deferred<void>();
+    const handlers = DaemonRpcs.toLayer({
+      Ping: () =>
+        Effect.sync(() => {
+          clearTimeout(this.#idleTimer);
+          return { protocol: 1 };
+        }),
+      OpenSession: () => this.#sessionStream(),
+      AcquirePlan: ({ plan }) => this.#leaseStream(plan),
     });
+    const server = RpcServer.layer(DaemonRpcs).pipe(
+      Layer.provide(handlers),
+      Layer.provideMerge(RpcServer.layerProtocolSocketServer),
+      Layer.provideMerge(NodeSocketServer.layer({ path: this.socketPath })),
+      Layer.provide(RpcSerialization.layerNdjson),
+    );
+    const program = Effect.sync(() => started.resolve(undefined)).pipe(
+      Effect.andThen(Effect.never),
+      Effect.provide(server),
+      Effect.ensuring(Effect.promise(() => this.#cleanup())),
+    );
+
+    this.#fiber = Effect.runFork(program);
+    void Effect.runPromise(Fiber.await(this.#fiber)).then((exit) => {
+      if (Exit.isFailure(exit)) started.reject(causeError(exit.cause));
+    });
+    await started.promise;
     this.#scheduleIdleShutdown();
     return this;
   }
@@ -103,81 +135,85 @@ export class DaemonServer {
   async #performClose(): Promise<void> {
     this.#closing = true;
     clearTimeout(this.#idleTimer);
-
-    for (const connection of this.#connections) connection.channel.destroy();
-    this.#connections.clear();
-
-    const stopping: Promise<unknown>[] = [];
-    for (const record of this.#services.values()) {
-      record.state = "stopping";
-      stopping.push(record.service[Symbol.asyncDispose]());
-      stopping.push(record.ready);
+    if (this.#fiber) {
+      await Effect.runPromise(Fiber.interrupt(this.#fiber));
+    } else {
+      await this.#cleanup();
     }
-    this.#services.clear();
-    await Promise.allSettled(stopping);
-
-    if (this.#server) {
-      const server = this.#server;
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      this.#server = undefined;
-    }
-    await rm(this.socketPath, { force: true });
-    this.#closed.resolve(undefined);
+    await this.closed;
   }
 
-  #accept(socket: Socket): void {
-    clearTimeout(this.#idleTimer);
-    const connection: DaemonConnection = {
-      channel: new JsonLineChannel(socket),
-      references: new Map(),
-      closed: false,
+  #leaseStream(plan: unknown): Stream.Stream<DaemonMessage, DaemonRpcError> {
+    const registerLease = (lease: ServiceLease) => {
+      this.#registerLease(lease);
     };
-    this.#connections.add(connection);
-    connection.channel.onMessage((message) => void this.#handleMessage(connection, message));
-    connection.channel.onClose(() => this.#connectionClosed(connection));
+    const releaseLease = (lease: ServiceLease) => this.#releaseLease(lease);
+    const acquirePlan = (lease: ServiceLease) => this.#acquirePlan(lease, plan);
+    return Stream.unwrap(
+      Effect.gen(function* () {
+        const queue = yield* Queue.unbounded<DaemonMessage, DaemonRpcError>();
+        const lease: ServiceLease = {
+          type: "services",
+          queue,
+          references: new Map(),
+          released: false,
+        };
+        registerLease(lease);
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseLease(lease)));
+        yield* Effect.forkScoped(
+          Effect.tryPromise({
+            try: () => acquirePlan(lease),
+            catch: (error) => toDaemonRpcError(error),
+          }).pipe(
+            Effect.flatMap((services) =>
+              Queue.offer(queue, { type: "ready", services }).pipe(Effect.asVoid),
+            ),
+            Effect.catch((error) => Queue.fail(queue, error).pipe(Effect.asVoid)),
+          ),
+        );
+        return Stream.fromQueue(queue);
+      }),
+    );
   }
 
-  async #handleMessage(connection: DaemonConnection, input: unknown): Promise<void> {
-    const message = asRecord(input);
-    if (message.type !== "request" || !Number.isSafeInteger(message.id)) return;
-    const id = message.id as number;
-    try {
-      let result: unknown;
-      switch (message.method) {
-        case "acquire-plan":
-          result = await this.#acquirePlan(connection, asRecord(message.params).plan);
-          break;
-        case "ping":
-          result = { protocol: 1 };
-          break;
-        default:
-          throw new TypeError(`unknown daemon method ${JSON.stringify(message.method)}`);
-      }
-      connection.channel.send({ type: "response", id, ok: true, result });
-    } catch (error) {
-      connection.channel.send({ type: "response", id, ok: false, error: serializeError(error) });
-    }
+  #sessionStream(): Stream.Stream<boolean> {
+    const registerLease = (lease: SessionLease) => this.#registerLease(lease);
+    const releaseLease = (lease: SessionLease) => this.#releaseLease(lease);
+    return Stream.unwrap(
+      Effect.gen(function* () {
+        const lease: SessionLease = { type: "session", released: false };
+        registerLease(lease);
+        yield* Effect.addFinalizer(() => Effect.sync(() => releaseLease(lease)));
+        return Stream.succeed(true).pipe(Stream.concat(Stream.never));
+      }),
+    );
   }
 
-  async #acquirePlan(connection: DaemonConnection, input: unknown): Promise<AcquiredPlan> {
+  #registerLease(lease: DaemonLease): void {
+    this.#leases.add(lease);
+    if (lease.type === "session") this.#connections.add(lease);
+    clearTimeout(this.#idleTimer);
+  }
+
+  async #acquirePlan(lease: ServiceLease, input: unknown): Promise<AcquiredService[]> {
     const plan = normalizePlan(input);
     const added: ServiceRecord[] = [];
-    const acquired: AcquiredPlan["services"] = [];
+    const acquired: AcquiredService[] = [];
     try {
       for (const definition of plan.services) {
-        const result = await this.#acquire(connection, definition);
+        const result = await this.#acquire(lease, definition);
         acquired.push(result.publicRecord);
         if (result.added) added.push(result.record);
       }
-      return { services: acquired };
+      return acquired;
     } catch (error) {
-      for (const record of added.reverse()) this.#release(connection, record);
+      for (const record of added.reverse()) this.#release(lease, record);
       throw error;
     }
   }
 
   async #acquire(
-    connection: DaemonConnection,
+    lease: ServiceLease,
     definition: NormalizedServiceDefinition,
   ): Promise<AcquireResult> {
     const fingerprint = definitionFingerprint(definition);
@@ -192,12 +228,12 @@ export class DaemonServer {
       this.#services.set(definition.name, record);
     }
 
-    const added = !connection.references.has(definition.name);
+    const added = !lease.references.has(definition.name);
     if (added) {
-      connection.references.set(definition.name, record);
-      record.connections.add(connection);
+      lease.references.set(definition.name, record);
+      record.leases.add(lease);
     }
-    connection.channel.send({
+    Queue.offerUnsafe(lease.queue, {
       type: "service-acquisition",
       service: definition.name,
       generation: record.generation,
@@ -224,7 +260,7 @@ export class DaemonServer {
       generation,
       service,
       state: "starting",
-      connections: new Set(),
+      leases: new Set(),
       ready: Promise.resolve(),
     };
 
@@ -234,15 +270,13 @@ export class DaemonServer {
         if (this.#services.get(definition.name) === record) record.state = "ready";
       },
       async (error: unknown) => {
-        if (this.#services.get(definition.name) === record) {
-          this.#services.delete(definition.name);
-        }
-        for (const connection of record.connections) {
-          if (connection.references.get(definition.name) === record) {
-            connection.references.delete(definition.name);
+        if (this.#services.get(definition.name) === record) this.#services.delete(definition.name);
+        for (const lease of record.leases) {
+          if (lease.references.get(definition.name) === record) {
+            lease.references.delete(definition.name);
           }
         }
-        record.connections.clear();
+        record.leases.clear();
         record.state = "stopping";
         await service[Symbol.asyncDispose]();
         this.#scheduleIdleShutdown();
@@ -257,37 +291,43 @@ export class DaemonServer {
     if (this.#services.get(record.definition.name) !== record) return;
 
     this.#services.delete(record.definition.name);
-    const event = {
-      type: "service-exited",
+    const error = toDaemonRpcError({
+      name: "ServiceExitedError",
+      message: `service ${JSON.stringify(record.definition.name)} exited`,
+      code: "SERVICE_EXITED",
       service: record.definition.name,
       generation: record.generation,
-      code: result.code,
+      exitCode: result.code,
       signal: result.signal,
-    };
-    for (const connection of record.connections) {
-      if (connection.references.get(record.definition.name) === record) {
-        connection.references.delete(record.definition.name);
-        connection.channel.send({ type: "event", event });
+    });
+    for (const lease of record.leases) {
+      if (lease.references.get(record.definition.name) === record) {
+        lease.references.delete(record.definition.name);
+        Queue.failCauseUnsafe(lease.queue, Cause.fail(error));
       }
     }
-    record.connections.clear();
+    record.leases.clear();
     this.#scheduleIdleShutdown();
   }
 
-  #connectionClosed(connection: DaemonConnection): void {
-    if (connection.closed) return;
-    connection.closed = true;
-    this.#connections.delete(connection);
-    for (const record of connection.references.values()) this.#release(connection, record);
-    connection.references.clear();
+  #releaseLease(lease: DaemonLease): void {
+    if (lease.released) return;
+    lease.released = true;
+    this.#leases.delete(lease);
+    if (lease.type === "session") {
+      this.#connections.delete(lease);
+    } else {
+      for (const record of lease.references.values()) this.#release(lease, record);
+      lease.references.clear();
+    }
     this.#scheduleIdleShutdown();
   }
 
-  #release(connection: DaemonConnection, record: ServiceRecord): void {
-    if (connection.references.get(record.definition.name) !== record) return;
-    connection.references.delete(record.definition.name);
-    record.connections.delete(connection);
-    if (record.connections.size !== 0) return;
+  #release(lease: ServiceLease, record: ServiceRecord): void {
+    if (lease.references.get(record.definition.name) !== record) return;
+    lease.references.delete(record.definition.name);
+    record.leases.delete(lease);
+    if (record.leases.size !== 0) return;
     if (this.#services.get(record.definition.name) !== record) return;
 
     this.#services.delete(record.definition.name);
@@ -302,8 +342,25 @@ export class DaemonServer {
     this.#idleTimer = setTimeout(() => void this.close(), this.idleTimeout);
     this.#idleTimer.unref?.();
   }
+
+  async #cleanup(): Promise<void> {
+    if (this.#cleaned) return;
+    this.#cleaned = true;
+    this.#closing = true;
+    clearTimeout(this.#idleTimer);
+    for (const lease of this.#leases) this.#releaseLease(lease);
+    const stopping = [...this.#services.values()].map((record) => {
+      record.state = "stopping";
+      return record.service[Symbol.asyncDispose]();
+    });
+    this.#services.clear();
+    await Promise.allSettled(stopping);
+    await rm(this.socketPath, { force: true });
+    this.#closed.resolve(undefined);
+  }
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+function causeError(cause: Cause.Cause<unknown>): Error {
+  const error = Cause.squash(cause);
+  return error instanceof Error ? error : new Error(String(error));
 }
